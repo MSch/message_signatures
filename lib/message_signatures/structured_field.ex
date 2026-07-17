@@ -1,6 +1,6 @@
 defmodule MessageSignatures.StructuredField do
   @moduledoc false
-  # RFC 8941 Structured Fields serialization: all bare item types,
+  # RFC 8941 Structured Fields parsing and serialization: all bare item types,
   # parameters, inner lists, lists, dictionaries. Seeded from
   # HTTPDigest.StructuredField (the scoped subset shipped in http_digest)
   # and widened: RFC 9421 needs inner lists with parameters
@@ -169,4 +169,226 @@ defmodule MessageSignatures.StructuredField do
        do: validate_key_rest(rest)
 
   defp validate_key_rest(_), do: {:error, :invalid_key}
+
+  ## Parsing (RFC 8941 §4.2)
+
+  @spec parse_dictionary(binary()) :: {:ok, [{String.t(), member()}]} | {:error, :malformed}
+  def parse_dictionary(input) when is_binary(input) do
+    case trim_sp(input) do
+      "" -> {:ok, []}
+      trimmed -> finish(parse_dict_members(trimmed, []))
+    end
+  end
+
+  @spec parse_list(binary()) :: {:ok, [member()]} | {:error, :malformed}
+  def parse_list(input) when is_binary(input) do
+    case trim_sp(input) do
+      "" -> {:ok, []}
+      trimmed -> finish(parse_list_members(trimmed, []))
+    end
+  end
+
+  @spec parse_item(binary()) :: {:ok, item()} | {:error, :malformed}
+  def parse_item(input) when is_binary(input) do
+    case parse_item_inner(trim_sp(input)) do
+      {:ok, item, ""} -> {:ok, item}
+      _ -> {:error, :malformed}
+    end
+  end
+
+  defp finish({:ok, members, ""}), do: {:ok, members}
+  defp finish(_), do: {:error, :malformed}
+
+  defp parse_dict_members(input, acc) do
+    with {:ok, key, rest} <- parse_key(input),
+         {:ok, member, rest} <- parse_dict_value(rest) do
+      continue_members(rest, put_ordered(acc, key, member), &parse_dict_members/2)
+    end
+  end
+
+  defp parse_dict_value(<<?=, rest::binary>>), do: parse_member(rest)
+
+  defp parse_dict_value(rest) do
+    with {:ok, params, rest} <- parse_params(rest),
+         do: {:ok, {:item, {:boolean, true}, params}, rest}
+  end
+
+  defp parse_list_members(input, acc) do
+    with {:ok, member, rest} <- parse_member(input) do
+      continue_members(rest, [member | acc], &parse_list_members/2)
+    end
+  end
+
+  defp continue_members(rest, acc, continue) do
+    case skip_ows(rest) do
+      "" ->
+        {:ok, Enum.reverse(acc), ""}
+
+      <<?,, rest::binary>> ->
+        case skip_ows(rest) do
+          "" -> :error
+          next -> continue.(next, acc)
+        end
+
+      _other ->
+        :error
+    end
+  end
+
+  # Duplicate keys: last value wins at the first occurrence's position.
+  # The accumulator is reversed, but List.keyreplace/4 preserves its position.
+  defp put_ordered(acc, key, member) do
+    if List.keymember?(acc, key, 0),
+      do: List.keyreplace(acc, key, 0, {key, member}),
+      else: [{key, member} | acc]
+  end
+
+  defp parse_member(<<?(, _::binary>> = input), do: parse_inner_list(input)
+  defp parse_member(input), do: parse_item_inner(input)
+
+  defp parse_inner_list(<<?(, rest::binary>>), do: parse_inner_items(skip_sp(rest), [])
+  defp parse_inner_list(_), do: :error
+
+  defp parse_inner_items(<<?), rest::binary>>, acc) do
+    with {:ok, params, rest} <- parse_params(rest),
+         do: {:ok, {:inner_list, Enum.reverse(acc), params}, rest}
+  end
+
+  defp parse_inner_items("", _acc), do: :error
+
+  defp parse_inner_items(input, acc) do
+    with {:ok, item, rest} <- parse_item_inner(input) do
+      case rest do
+        <<?), _::binary>> -> parse_inner_items(rest, [item | acc])
+        <<?\s, r::binary>> -> parse_inner_items(skip_sp(r), [item | acc])
+        _ -> :error
+      end
+    end
+  end
+
+  defp parse_item_inner(input) do
+    with {:ok, bare, rest} <- parse_bare_item(input),
+         {:ok, params, rest} <- parse_params(rest),
+         do: {:ok, {:item, bare, params}, rest}
+  end
+
+  defp parse_params(input), do: parse_params(input, [])
+
+  defp parse_params(<<?;, rest::binary>>, acc) do
+    rest = skip_sp(rest)
+
+    with {:ok, key, rest} <- parse_key(rest) do
+      case rest do
+        <<?=, rest::binary>> ->
+          with {:ok, bare, rest} <- parse_bare_item(rest),
+               do: parse_params(rest, put_ordered(acc, key, bare))
+
+        _ ->
+          parse_params(rest, put_ordered(acc, key, {:boolean, true}))
+      end
+    end
+  end
+
+  defp parse_params(input, acc), do: {:ok, Enum.reverse(acc), input}
+
+  defp parse_key(<<c, _::binary>> = input) when c in ?a..?z or c == ?*, do: take_key(input, <<>>)
+  defp parse_key(_), do: :error
+
+  defp take_key(<<c, rest::binary>>, acc)
+       when c in ?a..?z or c in ?0..?9 or c in [?_, ?-, ?., ?*],
+       do: take_key(rest, <<acc::binary, c>>)
+
+  defp take_key(rest, acc), do: {:ok, acc, rest}
+
+  defp parse_bare_item(<<c, _::binary>> = input) when c == ?- or c in ?0..?9,
+    do: parse_number(input)
+
+  defp parse_bare_item(<<?", rest::binary>>), do: parse_string(rest, <<>>)
+
+  defp parse_bare_item(<<c, _::binary>> = input) when c in ?A..?Z or c in ?a..?z or c == ?*,
+    do: parse_token(input, <<>>)
+
+  defp parse_bare_item(<<?:, rest::binary>>), do: parse_byte_seq(rest, <<>>)
+  defp parse_bare_item(<<??, rest::binary>>), do: parse_boolean(rest)
+  defp parse_bare_item(_), do: :error
+
+  defp parse_number(input) do
+    {sign, rest} =
+      case input do
+        <<?-, r::binary>> -> {-1, r}
+        _ -> {1, input}
+      end
+
+    with {:ok, int_digits, rest} <- take_digits(rest, <<>>) do
+      case rest do
+        <<?., r::binary>> ->
+          with {:ok, frac, r} <- take_digits(r, <<>>),
+               true <- byte_size(int_digits) <= 12 and byte_size(frac) in 1..3 do
+            {:ok, {:decimal, sign * String.to_float(int_digits <> "." <> frac)}, r}
+          else
+            _ -> :error
+          end
+
+        _ ->
+          if byte_size(int_digits) <= 15,
+            do: {:ok, {:integer, sign * String.to_integer(int_digits)}, rest},
+            else: :error
+      end
+    end
+  end
+
+  defp take_digits(<<c, rest::binary>>, acc) when c in ?0..?9,
+    do: take_digits(rest, <<acc::binary, c>>)
+
+  defp take_digits(_rest, <<>>), do: :error
+  defp take_digits(rest, acc), do: {:ok, acc, rest}
+
+  defp parse_string(<<?", rest::binary>>, acc), do: {:ok, {:string, acc}, rest}
+
+  defp parse_string(<<?\\, c, rest::binary>>, acc) when c in [?", ?\\],
+    do: parse_string(rest, <<acc::binary, c>>)
+
+  defp parse_string(<<c, rest::binary>>, acc)
+       when c in 0x20..0x7E and c not in [?", ?\\],
+       do: parse_string(rest, <<acc::binary, c>>)
+
+  defp parse_string(_, _), do: :error
+
+  defp parse_token(<<c, rest::binary>>, acc)
+       when c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c in @tchar_extra,
+       do: parse_token(rest, <<acc::binary, c>>)
+
+  defp parse_token(rest, acc), do: {:ok, {:token, acc}, rest}
+
+  defp parse_byte_seq(<<?:, rest::binary>>, acc) do
+    case decode_base64(acc) do
+      {:ok, bytes} -> {:ok, {:binary, bytes}, rest}
+      :error -> :error
+    end
+  end
+
+  defp parse_byte_seq(<<c, rest::binary>>, acc)
+       when c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c in [?+, ?/, ?=],
+       do: parse_byte_seq(rest, <<acc::binary, c>>)
+
+  defp parse_byte_seq(_, _), do: :error
+
+  defp decode_base64(b64) do
+    case Base.decode64(b64) do
+      {:ok, bytes} -> {:ok, bytes}
+      :error -> Base.decode64(b64, padding: false)
+    end
+  end
+
+  defp parse_boolean(<<?1, rest::binary>>), do: {:ok, {:boolean, true}, rest}
+  defp parse_boolean(<<?0, rest::binary>>), do: {:ok, {:boolean, false}, rest}
+  defp parse_boolean(_), do: :error
+
+  defp skip_sp(<<?\s, rest::binary>>), do: skip_sp(rest)
+  defp skip_sp(input), do: input
+
+  defp skip_ows(<<c, rest::binary>>) when c in [?\s, ?\t], do: skip_ows(rest)
+  defp skip_ows(input), do: input
+
+  defp trim_sp(input), do: String.trim(input, " ")
 end

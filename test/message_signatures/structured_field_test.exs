@@ -90,4 +90,110 @@ defmodule MessageSignatures.StructuredFieldTest do
              ]) == {:ok, "sugar, (a b)"}
     end
   end
+
+  describe "parse_item/1" do
+    alias MessageSignatures.StructuredField, as: SF
+
+    test "bare items round-trip" do
+      assert SF.parse_item("42") == {:ok, {:item, {:integer, 42}, []}}
+      assert SF.parse_item("-3.14") == {:ok, {:item, {:decimal, -3.14}, []}}
+
+      assert SF.parse_item(~s("say \\"hi\\" \\\\ bye")) ==
+               {:ok, {:item, {:string, ~s(say "hi" \\ bye)}, []}}
+
+      assert SF.parse_item("*tok:en/1") == {:ok, {:item, {:token, "*tok:en/1"}, []}}
+      assert SF.parse_item(":aGVsbG8=:") == {:ok, {:item, {:binary, "hello"}, []}}
+      assert SF.parse_item("?1") == {:ok, {:item, {:boolean, true}, []}}
+      assert SF.parse_item("?0") == {:ok, {:item, {:boolean, false}, []}}
+    end
+
+    test "item with parameters, order and bare-true preserved" do
+      assert SF.parse_item(~s("@query-param";req;name="Pet")) ==
+               {:ok,
+                {:item, {:string, "@query-param"},
+                 [{"req", {:boolean, true}}, {"name", {:string, "Pet"}}]}}
+    end
+
+    test "surrounding SP tolerated, anything else is not" do
+      assert SF.parse_item("  42  ") == {:ok, {:item, {:integer, 42}, []}}
+      assert SF.parse_item("42 x") == {:error, :malformed}
+    end
+  end
+
+  describe "parse_dictionary/1" do
+    alias MessageSignatures.StructuredField, as: SF
+
+    test "Signature-Input-shaped dictionary" do
+      input = ~s{sig1=("@method" "@path");created=1618884473;keyid="test-key"}
+
+      assert SF.parse_dictionary(input) ==
+               {:ok,
+                [
+                  {"sig1",
+                   {:inner_list,
+                    [{:item, {:string, "@method"}, []}, {:item, {:string, "@path"}, []}],
+                    [{"created", {:integer, 1_618_884_473}}, {"keyid", {:string, "test-key"}}]}}
+                ]}
+    end
+
+    test "bare keys are boolean-true items; params attach to them" do
+      assert SF.parse_dictionary("a, b;p=1, c=9") ==
+               {:ok,
+                [
+                  {"a", {:item, {:boolean, true}, []}},
+                  {"b", {:item, {:boolean, true}, [{"p", {:integer, 1}}]}},
+                  {"c", {:item, {:integer, 9}, []}}
+                ]}
+    end
+
+    test "duplicate keys: last value wins, first position kept" do
+      assert SF.parse_dictionary("a=1, b=2, a=3") ==
+               {:ok, [{"a", {:item, {:integer, 3}, []}}, {"b", {:item, {:integer, 2}, []}}]}
+    end
+
+    test "empty input is an empty dictionary" do
+      assert SF.parse_dictionary("") == {:ok, []}
+      assert SF.parse_dictionary("   ") == {:ok, []}
+    end
+
+    test "malformed inputs fail" do
+      for bad <- [
+            "a=",
+            "a=1,",
+            ",a=1",
+            "a=1 b=2",
+            "A=1",
+            "a=:!!!:",
+            "a=:aGk",
+            ~s(a="unterminated),
+            "a=?2",
+            "a=1;P=1",
+            "a=(1 2",
+            "a=9999999999999999",
+            "a=1.5555",
+            "a=1234567890123.0"
+          ] do
+        assert SF.parse_dictionary(bad) == {:error, :malformed}, "expected failure for: #{bad}"
+      end
+    end
+  end
+
+  describe "parse_list/1" do
+    alias MessageSignatures.StructuredField, as: SF
+
+    test "mixed members with inner lists" do
+      assert SF.parse_list(~s{sugar, ("a" "b");q=1}) ==
+               {:ok,
+                [
+                  {:item, {:token, "sugar"}, []},
+                  {:inner_list, [{:item, {:string, "a"}, []}, {:item, {:string, "b"}, []}],
+                   [{"q", {:integer, 1}}]}
+                ]}
+    end
+
+    test "empty and malformed" do
+      assert SF.parse_list("") == {:ok, []}
+      assert SF.parse_list("a,") == {:error, :malformed}
+    end
+  end
 end
