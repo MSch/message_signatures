@@ -184,4 +184,96 @@ defmodule MessageSignatures.ComponentTest do
               }} = value!(~s("@query-param";name="missing";req), resp)
     end
   end
+
+  describe "value/3 — field components" do
+    alias MessageSignatures.{Component, Error, Message}
+
+    defp field_msg(headers),
+      do: Message.from_request(method: :get, url: "https://example.com/", headers: headers)
+
+    defp fvalue!(identifier, msg, opts \\ []) do
+      {:ok, component} = Component.parse(identifier)
+      Component.value(component, msg, opts)
+    end
+
+    test "plain fields use canonicalized comma-joined values" do
+      msg = field_msg([{"x-multi", " one "}, {"x-multi", "two"}])
+
+      assert fvalue!("x-multi", msg) == {:ok, ["one, two"]}
+      assert {:error, %Error{reason: :component_not_found}} = fvalue!("absent", msg)
+    end
+
+    test "req resolves plain fields against the bound request and keeps the original component" do
+      request = field_msg([{"content-type", "application/json"}])
+      response = Message.from_response(status: 200, headers: [], request: request)
+
+      assert fvalue!(~s("content-type";req), response) == {:ok, ["application/json"]}
+
+      assert {:error,
+              %Error{
+                reason: :component_not_found,
+                component: ~s("missing";req)
+              }} = fvalue!(~s("missing";req), response)
+    end
+
+    test "sf parameter re-serializes via the registered SF type" do
+      msg = field_msg([{"priority", "u=3,   i"}])
+
+      assert fvalue!(~s("priority";sf), msg) == {:ok, ["u=3, i"]}
+    end
+
+    test "sf caller types override the built-in field registry" do
+      msg = field_msg([{"priority", "u=3, i"}])
+
+      assert {:error, %Error{reason: :malformed_field_value}} =
+               fvalue!(~s("priority";sf), msg, sf_types: %{"priority" => :list})
+    end
+
+    test "sf on an unregistered field needs :sf_types" do
+      msg = field_msg([{"x-custom", "a=1"}])
+
+      assert {:error, %Error{reason: :unknown_sf_type}} = fvalue!(~s("x-custom";sf), msg)
+
+      assert fvalue!(~s("x-custom";sf), msg, sf_types: %{"x-custom" => :dictionary}) ==
+               {:ok, ["a=1"]}
+    end
+
+    test "sf fails on values that do not parse as the declared type" do
+      msg = field_msg([{"priority", "not }{ sf"}])
+
+      assert {:error, %Error{reason: :malformed_field_value}} = fvalue!(~s("priority";sf), msg)
+    end
+
+    test "key parameter extracts a single dictionary member, re-serialized" do
+      msg = field_msg([{"example-dict", " a=1,    b=2;x=1;y=2,   c=(a   b   c)"}])
+      opts = [sf_types: %{"example-dict" => :dictionary}]
+
+      assert fvalue!(~s("example-dict";key="a"), msg, opts) == {:ok, ["1"]}
+      assert fvalue!(~s("example-dict";key="b"), msg, opts) == {:ok, ["2;x=1;y=2"]}
+      assert fvalue!(~s("example-dict";key="c"), msg, opts) == {:ok, ["(a b c)"]}
+
+      assert {:error, %Error{reason: :component_not_found}} =
+               fvalue!(~s("example-dict";key="absent"), msg, opts)
+    end
+
+    test "key parses as a dictionary regardless of the registry" do
+      msg = field_msg([{"x-dict", "a=1"}])
+
+      assert fvalue!(~s("x-dict";key="a"), msg) == {:ok, ["1"]}
+    end
+
+    test "key reports malformed dictionary values" do
+      msg = field_msg([{"x-dict", "not }{ sf"}])
+
+      assert {:error, %Error{reason: :malformed_field_value}} =
+               fvalue!(~s("x-dict";key="a"), msg)
+    end
+
+    test "bs parameter wraps each raw instance as a byte sequence" do
+      msg = field_msg([{"x-thing", "value, with, lots"}, {"x-thing", "of, commas"}])
+
+      assert fvalue!(~s("x-thing";bs), msg) ==
+               {:ok, [":dmFsdWUsIHdpdGgsIGxvdHM=:, :b2YsIGNvbW1hcw==:"]}
+    end
+  end
 end

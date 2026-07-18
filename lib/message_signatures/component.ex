@@ -7,7 +7,7 @@ defmodule MessageSignatures.Component do
   and `@signature-params` line must reproduce it byte-for-byte.
   """
 
-  alias MessageSignatures.{Error, Message, StructuredField}
+  alias MessageSignatures.{Error, Message, SFFields, StructuredField}
 
   defstruct name: nil, params: []
 
@@ -113,12 +113,86 @@ defmodule MessageSignatures.Component do
 
   defp resolve(component, message, opts), do: field_component_value(component, message, opts)
 
-  defp field_component_value(component, message, _opts) do
+  defp field_component_value(component, message, opts) do
+    cond do
+      param(component, "bs") == {:boolean, true} -> bs_value(component, message)
+      key = string_param(component, "key") -> key_value(component, message, key)
+      param(component, "sf") == {:boolean, true} -> sf_value(component, message, opts)
+      true -> plain_value(component, message)
+    end
+  end
+
+  defp string_param(component, key) do
+    case param(component, key) do
+      {:string, string} -> string
+      _ -> nil
+    end
+  end
+
+  defp plain_value(component, message) do
     case Message.field_value(message, component.name) do
       {:ok, value} -> {:ok, [value]}
       :error -> not_found(component)
     end
   end
+
+  defp bs_value(component, message) do
+    case Message.field_instances(message, component.name) do
+      [] -> not_found(component)
+      instances -> {:ok, [Enum.map_join(instances, ", ", &(":" <> Base.encode64(&1) <> ":"))]}
+    end
+  end
+
+  # `key` implies the field is a Dictionary (RFC 9421 Section 2.1.2).
+  defp key_value(component, message, key) do
+    with {:ok, raw} <- fetch_field(component, message),
+         {:ok, members} <- parse_as(:dictionary, raw),
+         {_key, member} <- List.keyfind(members, key, 0) || :missing,
+         {:ok, serialized} <- StructuredField.serialize_member(member) do
+      {:ok, [serialized]}
+    else
+      :missing -> not_found(component)
+      {:error, %Error{}} = error -> error
+      {:error, _} -> malformed_field(component)
+    end
+  end
+
+  defp sf_value(component, message, opts) do
+    overrides = Keyword.get(opts, :sf_types, %{})
+
+    case SFFields.type(component.name, overrides) do
+      nil ->
+        {:error, %Error{reason: :unknown_sf_type, component: serialize(component)}}
+
+      type ->
+        with {:ok, raw} <- fetch_field(component, message),
+             {:ok, parsed} <- parse_as(type, raw),
+             {:ok, serialized} <- reserialize_as(type, parsed) do
+          {:ok, [serialized]}
+        else
+          {:error, %Error{}} = error -> error
+          {:error, _} -> malformed_field(component)
+        end
+    end
+  end
+
+  defp fetch_field(component, message) do
+    case Message.field_value(message, component.name) do
+      {:ok, raw} -> {:ok, raw}
+      :error -> not_found(component)
+    end
+  end
+
+  defp parse_as(:dictionary, raw), do: StructuredField.parse_dictionary(raw)
+  defp parse_as(:list, raw), do: StructuredField.parse_list(raw)
+  defp parse_as(:item, raw), do: StructuredField.parse_item(raw)
+
+  defp reserialize_as(:dictionary, parsed), do: StructuredField.serialize_dictionary(parsed)
+  defp reserialize_as(:list, parsed), do: StructuredField.serialize_list(parsed)
+  defp reserialize_as(:item, parsed), do: StructuredField.serialize_item(parsed)
+
+  defp malformed_field(component),
+    do: {:error, %Error{reason: :malformed_field_value, component: serialize(component)}}
 
   defp derived_value(%{name: "@method"} = component, message),
     do: request_only(component, message, & &1.method)
