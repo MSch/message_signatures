@@ -7,7 +7,7 @@ defmodule MessageSignatures.Component do
   and `@signature-params` line must reproduce it byte-for-byte.
   """
 
-  alias MessageSignatures.{Error, StructuredField}
+  alias MessageSignatures.{Error, Message, StructuredField}
 
   defstruct name: nil, params: []
 
@@ -85,6 +85,158 @@ defmodule MessageSignatures.Component do
   @spec strip_req(t()) :: t()
   def strip_req(%__MODULE__{params: params} = component),
     do: %{component | params: List.keydelete(params, "req", 0)}
+
+  @doc """
+  Resolves a component to its base-line values against a message.
+
+  Returns a list: every component yields exactly one value except
+  `@query-param`, where a repeated parameter yields one value per occurrence.
+  """
+  @spec value(t(), Message.t(), keyword()) :: {:ok, [String.t()]} | {:error, Error.t()}
+  def value(%__MODULE__{} = component, %Message{} = message, opts) do
+    if req?(component) do
+      case message do
+        %Message{kind: :response, request: %Message{} = request} ->
+          resolve(strip_req(component), request, opts)
+          |> preserve_original_component(component)
+
+        _ ->
+          not_found(component)
+      end
+    else
+      resolve(component, message, opts)
+    end
+  end
+
+  defp resolve(%__MODULE__{name: "@" <> _} = component, message, _opts),
+    do: derived_value(component, message)
+
+  defp resolve(component, message, opts), do: field_component_value(component, message, opts)
+
+  defp field_component_value(component, message, _opts) do
+    case Message.field_value(message, component.name) do
+      {:ok, value} -> {:ok, [value]}
+      :error -> not_found(component)
+    end
+  end
+
+  defp derived_value(%{name: "@method"} = component, message),
+    do: request_only(component, message, & &1.method)
+
+  defp derived_value(%{name: "@target-uri"} = component, message),
+    do: request_only(component, message, &URI.to_string(&1.uri))
+
+  defp derived_value(%{name: "@scheme"} = component, message),
+    do: request_only(component, message, &String.downcase(&1.uri.scheme))
+
+  defp derived_value(%{name: "@authority"} = component, message),
+    do: request_only(component, message, &authority/1)
+
+  defp derived_value(%{name: "@request-target"} = component, message),
+    do: request_only(component, message, &(path_or_root(&1.uri) <> query_suffix(&1.uri)))
+
+  defp derived_value(%{name: "@path"} = component, message),
+    do: request_only(component, message, &path_or_root(&1.uri))
+
+  defp derived_value(%{name: "@query"} = component, message),
+    do: request_only(component, message, &("?" <> (&1.uri.query || "")))
+
+  defp derived_value(%{name: "@query-param"} = component, message),
+    do: query_param_values(component, message)
+
+  defp derived_value(%{name: "@status"} = _component, %Message{kind: :response, status: status}),
+    do: {:ok, [Integer.to_string(status)]}
+
+  defp derived_value(component, _message), do: not_found(component)
+
+  defp request_only(_component, %Message{kind: :request} = message, fun),
+    do: {:ok, [fun.(message)]}
+
+  defp request_only(component, _message, _fun), do: not_found(component)
+
+  defp authority(%Message{uri: uri}) do
+    host = uri.host |> String.downcase() |> authority_host()
+
+    if uri.port == URI.default_port(uri.scheme), do: host, else: "#{host}:#{uri.port}"
+  end
+
+  defp authority_host(host) do
+    if String.contains?(host, ":"), do: "[#{host}]", else: host
+  end
+
+  defp path_or_root(%URI{path: path}) when path in [nil, ""], do: "/"
+  defp path_or_root(%URI{path: path}), do: path
+
+  defp query_suffix(%URI{query: nil}), do: ""
+  defp query_suffix(%URI{query: query}), do: "?" <> query
+
+  defp query_param_values(component, %Message{kind: :request, uri: uri}) do
+    {:string, raw_name} = param(component, "name")
+
+    with {:ok, wanted} <- pct_recode(raw_name),
+         {:ok, pairs} <- query_pairs(uri.query || "") do
+      case for {name, value} <- pairs, name == wanted, do: value do
+        [] -> not_found(component)
+        values -> {:ok, values}
+      end
+    else
+      _ -> not_found(component)
+    end
+  end
+
+  defp query_param_values(component, _message), do: not_found(component)
+
+  defp query_pairs(query) do
+    query
+    |> String.split("&", trim: true)
+    |> Enum.reduce_while({:ok, []}, fn pair, {:ok, acc} ->
+      {name, value} =
+        case String.split(pair, "=", parts: 2) do
+          [name, value] -> {name, value}
+          [name] -> {name, ""}
+        end
+
+      with {:ok, name} <- pct_recode(name), {:ok, value} <- pct_recode(value) do
+        {:cont, {:ok, [{name, value} | acc]}}
+      else
+        _ -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, pairs} -> {:ok, Enum.reverse(pairs)}
+      :error -> :error
+    end
+  end
+
+  defp pct_recode(string) do
+    if valid_percent_encoding?(string) do
+      {:ok, string |> URI.decode() |> URI.encode(&unreserved?/1)}
+    else
+      :error
+    end
+  end
+
+  defp valid_percent_encoding?(<<>>), do: true
+
+  defp valid_percent_encoding?(<<"%", first, second, rest::binary>>) do
+    hex_digit?(first) and hex_digit?(second) and valid_percent_encoding?(rest)
+  end
+
+  defp valid_percent_encoding?(<<"%", _::binary>>), do: false
+  defp valid_percent_encoding?(<<_byte, rest::binary>>), do: valid_percent_encoding?(rest)
+
+  defp hex_digit?(byte), do: byte in ?0..?9 or byte in ?A..?F or byte in ?a..?f
+
+  defp unreserved?(byte),
+    do: byte in ?A..?Z or byte in ?a..?z or byte in ?0..?9 or byte in [?-, ?., ?_, ?~]
+
+  defp not_found(component),
+    do: {:error, %Error{reason: :component_not_found, component: serialize(component)}}
+
+  defp preserve_original_component({:error, %Error{} = error}, component),
+    do: {:error, %{error | component: serialize(component)}}
+
+  defp preserve_original_component(result, _component), do: result
 
   defp validate(%__MODULE__{name: name, params: params}) do
     cond do
