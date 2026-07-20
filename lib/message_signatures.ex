@@ -10,14 +10,18 @@ defmodule MessageSignatures do
 
   alias MessageSignatures.{
     Algorithms,
+    Component,
     Error,
     Message,
     SignatureBase,
     SignatureParams,
-    StructuredField
+    StructuredField,
+    VerifyResult
   }
 
   @sign_opts [:key, :key_id, :label, :components, :params, :sf_types]
+  @verify_opts [:key_resolver, :label, :tag, :policy, :nonce_checker, :sf_types, :now]
+  @policy_keys [:required_components, :algorithms, :max_age, :clock_skew, :require_created]
   @param_order [:created, :expires, :nonce, :alg, :keyid, :tag]
 
   @doc """
@@ -45,6 +49,45 @@ defmodule MessageSignatures do
          {"signature-input", label <> "=" <> signature_input},
          {"signature", signature_value}
        ]}
+    end
+  end
+
+  @doc """
+  Verifies one signature on a message.
+
+  Verification fails closed by default: requests must cover `@method` and
+  `@target-uri`, responses must cover `@status`, `created` is required, and
+  signatures older than 300 seconds are rejected with 30 seconds of clock
+  skew. Relaxations, including `required_components: []`, must be explicit.
+  """
+  @spec verify(Message.t(), keyword()) :: {:ok, VerifyResult.t()} | {:error, Error.t()}
+  def verify(%Message{} = message, opts) do
+    opts = validate_verify_opts!(opts)
+    policy = build_policy!(message, opts)
+    sf_types = opts |> explicit_option(:sf_types, %{}) |> validate_sf_types!()
+    validate_selector!(:label, opts[:label])
+    validate_selector!(:tag, opts[:tag])
+    validate_callback_option!(:key_resolver, opts[:key_resolver], :resolve_verify_key)
+    validate_callback_option!(:nonce_checker, opts[:nonce_checker], :check_nonce)
+    verification_now = verify_now!(opts)
+
+    with {:ok, entries} <- parse_signatures(message),
+         {:ok, entry} <- select(entries, opts),
+         context = %{
+           label: entry.label,
+           tag: SignatureParams.tag(entry.params),
+           message: message,
+           params: entry.params
+         },
+         {:ok, {algorithm, material}} <- resolve_key(opts[:key_resolver], entry, context),
+         :ok <- check_algorithm(algorithm, entry, policy),
+         :ok <- check_required_components(entry, policy),
+         :ok <- check_freshness(entry, policy, verification_now),
+         :ok <- check_nonce(opts[:nonce_checker], entry, context),
+         {:ok, base} <- SignatureBase.build(message, entry.params, sf_types: sf_types),
+         :ok <- check_signature(algorithm, material, base, entry),
+         {:ok, result} <- verification_result(entry, algorithm) do
+      {:ok, result}
     end
   end
 
@@ -164,6 +207,319 @@ defmodule MessageSignatures do
       _ ->
         raise ArgumentError, "sign/2 requires key: {algorithm, material}"
     end
+  end
+
+  defp validate_verify_opts!(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      Keyword.validate!(opts, @verify_opts)
+    else
+      raise ArgumentError, "verify/2 options must be a keyword list"
+    end
+  end
+
+  defp validate_verify_opts!(_opts),
+    do: raise(ArgumentError, "verify/2 options must be a keyword list")
+
+  defp build_policy!(message, opts) do
+    supplied = explicit_option(opts, :policy, [])
+
+    unless Keyword.keyword?(supplied) do
+      raise ArgumentError, "verify/2 :policy must be a keyword list"
+    end
+
+    default_policy(message)
+    |> Keyword.merge(Keyword.validate!(supplied, @policy_keys))
+    |> validate_policy!()
+  end
+
+  defp validate_policy!(policy) do
+    required_components = validate_required_components!(policy[:required_components])
+    algorithms = policy[:algorithms]
+    max_age = policy[:max_age]
+    clock_skew = policy[:clock_skew]
+    require_created = policy[:require_created]
+
+    unless algorithms == :all or
+             (is_list(algorithms) and Enum.all?(algorithms, &Algorithms.known?/1)) do
+      raise ArgumentError, "verify/2 :algorithms must be :all or a list of known algorithms"
+    end
+
+    unless max_age == :infinity or (is_integer(max_age) and max_age >= 0) do
+      raise ArgumentError, "verify/2 :max_age must be a non-negative integer or :infinity"
+    end
+
+    unless is_integer(clock_skew) and clock_skew >= 0 do
+      raise ArgumentError, "verify/2 :clock_skew must be a non-negative integer"
+    end
+
+    unless is_boolean(require_created) do
+      raise ArgumentError, "verify/2 :require_created must be a boolean"
+    end
+
+    Keyword.put(policy, :required_components, required_components)
+  end
+
+  defp validate_required_components!(components) when is_list(components) do
+    unless Enum.all?(components, &is_binary/1) do
+      raise ArgumentError, "verify/2 :required_components must be a list of strings"
+    end
+
+    Enum.map(components, fn component ->
+      case Component.parse(component) do
+        {:ok, parsed} ->
+          Component.serialize(parsed)
+
+        {:error, %Error{reason: reason}} ->
+          raise ArgumentError,
+                "verify/2 invalid :required_components component #{inspect(component)}: #{reason}"
+      end
+    end)
+  end
+
+  defp validate_required_components!(_components),
+    do: raise(ArgumentError, "verify/2 :required_components must be a list of strings")
+
+  defp validate_selector!(_name, nil), do: :ok
+  defp validate_selector!(_name, value) when is_binary(value), do: :ok
+
+  defp validate_selector!(name, _value),
+    do: raise(ArgumentError, "verify/2 :#{name} must be a string")
+
+  defp validate_callback_option!(_option, nil, _function), do: :ok
+
+  defp validate_callback_option!(_option, callback, _function) when is_function(callback, 2),
+    do: :ok
+
+  defp validate_callback_option!(option, module, function) when is_atom(module) do
+    unless Code.ensure_loaded?(module) and function_exported?(module, function, 2) do
+      raise ArgumentError,
+            "verify/2 :#{option} module #{inspect(module)} must export #{function}/2"
+    end
+  end
+
+  defp validate_callback_option!(option, _callback, _function),
+    do: raise(ArgumentError, "verify/2 :#{option} must be a module or arity-2 function")
+
+  defp verify_now!(opts) do
+    case Keyword.fetch(opts, :now) do
+      :error ->
+        System.os_time(:second)
+
+      {:ok, now} when is_integer(now) ->
+        now
+
+      {:ok, _now} ->
+        raise ArgumentError, "verify/2 :now must be an integer Unix timestamp"
+    end
+  end
+
+  defp explicit_option(opts, key, default) do
+    case Keyword.fetch(opts, key) do
+      {:ok, value} -> value
+      :error -> default
+    end
+  end
+
+  defp resolve_key(nil, _entry, _context),
+    do: raise(ArgumentError, "verify/2 requires :key_resolver")
+
+  defp resolve_key(resolver, entry, context) do
+    key_id = SignatureParams.keyid(entry.params)
+    result = invoke_callback!(resolver, :resolve_verify_key, [key_id, context], :key_resolver)
+
+    case result do
+      {:ok, {algorithm, material}} when is_atom(algorithm) ->
+        if Algorithms.known?(algorithm) do
+          {:ok, {algorithm, material}}
+        else
+          {:error, %Error{reason: :unknown_algorithm, algorithm: algorithm, label: entry.label}}
+        end
+
+      {:error, detail} ->
+        {:error,
+         %Error{
+           reason: :unknown_key,
+           key_id: key_id,
+           label: entry.label,
+           detail: detail
+         }}
+
+      _other ->
+        raise ArgumentError,
+              "verify/2 key resolver must return {:ok, {algorithm, material}} or {:error, detail}"
+    end
+  end
+
+  defp check_algorithm(algorithm, entry, policy) do
+    with :ok <- check_alg_param(algorithm, SignatureParams.alg(entry.params), entry) do
+      case policy[:algorithms] do
+        :all ->
+          :ok
+
+        allowed ->
+          if algorithm in allowed do
+            :ok
+          else
+            {:error,
+             %Error{
+               reason: :algorithm_not_allowed,
+               algorithm: algorithm,
+               label: entry.label
+             }}
+          end
+      end
+    end
+  end
+
+  defp check_alg_param(_resolved, nil, _entry), do: :ok
+
+  defp check_alg_param(resolved, claimed_iana, entry) do
+    case Algorithms.from_iana(claimed_iana) do
+      {:ok, ^resolved} ->
+        :ok
+
+      {:ok, other} ->
+        {:error,
+         %Error{
+           reason: :algorithm_mismatch,
+           algorithm: other,
+           label: entry.label,
+           detail: {:resolved, resolved}
+         }}
+
+      :error ->
+        {:error, %Error{reason: :unknown_algorithm, algorithm: claimed_iana, label: entry.label}}
+    end
+  end
+
+  defp check_required_components(entry, policy) do
+    covered = entry.params.components |> Enum.map(&Component.serialize/1) |> MapSet.new()
+
+    Enum.reduce_while(policy[:required_components], :ok, fn required, :ok ->
+      if MapSet.member?(covered, required) do
+        {:cont, :ok}
+      else
+        {:halt,
+         {:error,
+          %Error{
+            reason: :missing_required_component,
+            component: required,
+            label: entry.label
+          }}}
+      end
+    end)
+  end
+
+  defp check_freshness(entry, policy, now) do
+    created = SignatureParams.created(entry.params)
+    expires = SignatureParams.expires(entry.params)
+    skew = policy[:clock_skew]
+
+    cond do
+      is_nil(created) and policy[:require_created] ->
+        {:error, %Error{reason: :missing_created, label: entry.label}}
+
+      is_integer(created) and created > now + skew ->
+        {:error, %Error{reason: :not_yet_valid, label: entry.label}}
+
+      is_integer(expires) and now > expires + skew ->
+        {:error, %Error{reason: :expired, label: entry.label}}
+
+      is_integer(created) and policy[:max_age] != :infinity and
+          now - created > policy[:max_age] ->
+        {:error, %Error{reason: :expired, label: entry.label}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_nonce(nil, _entry, _context), do: :ok
+
+  defp check_nonce(checker, entry, context) do
+    nonce = SignatureParams.nonce(entry.params)
+    result = invoke_callback!(checker, :check_nonce, [nonce, context], :nonce_checker)
+
+    case result do
+      :ok ->
+        :ok
+
+      {:error, detail} ->
+        {:error, %Error{reason: :nonce_rejected, label: entry.label, detail: detail}}
+
+      _other ->
+        raise ArgumentError, "verify/2 nonce checker must return :ok or {:error, detail}"
+    end
+  end
+
+  defp invoke_callback!(callback, _function, arguments, _option)
+       when is_function(callback, 2),
+       do: apply(callback, arguments)
+
+  defp invoke_callback!(module, function, arguments, _option) when is_atom(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, function, 2) do
+      apply(module, function, arguments)
+    else
+      raise ArgumentError,
+            "verify/2 callback module #{inspect(module)} must export #{function}/2"
+    end
+  end
+
+  defp invoke_callback!(_callback, _function, _arguments, option),
+    do: raise(ArgumentError, "verify/2 :#{option} must be a module or arity-2 function")
+
+  defp check_signature(algorithm, material, base, entry) do
+    case Algorithms.verify(algorithm, material, base, entry.signature) do
+      :ok ->
+        :ok
+
+      {:error, :signature_mismatch} ->
+        {:error, %Error{reason: :signature_mismatch, label: entry.label, algorithm: algorithm}}
+    end
+  end
+
+  defp verification_result(entry, algorithm) do
+    with {:ok, created} <- unix_datetime(SignatureParams.created(entry.params), :created, entry),
+         {:ok, expires} <- unix_datetime(SignatureParams.expires(entry.params), :expires, entry) do
+      {:ok,
+       %VerifyResult{
+         label: entry.label,
+         key_id: SignatureParams.keyid(entry.params),
+         algorithm: algorithm,
+         covered: Enum.map(entry.params.components, &Component.serialize/1),
+         created: created,
+         expires: expires,
+         nonce: SignatureParams.nonce(entry.params),
+         tag: SignatureParams.tag(entry.params)
+       }}
+    end
+  end
+
+  defp unix_datetime(nil, _name, _entry), do: {:ok, nil}
+
+  defp unix_datetime(seconds, name, entry) do
+    case DateTime.from_unix(seconds) do
+      {:ok, datetime} ->
+        {:ok, datetime}
+
+      {:error, :invalid_unix_time} ->
+        {:error,
+         %Error{
+           reason: :malformed_signature_input,
+           label: entry.label,
+           detail: {:timestamp_out_of_range, name, seconds}
+         }}
+    end
+  end
+
+  defp default_policy(message) do
+    [
+      required_components: default_components(message),
+      algorithms: :all,
+      max_age: 300,
+      clock_skew: 30,
+      require_created: true
+    ]
   end
 
   defp fetch_label(opts) do
