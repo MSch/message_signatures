@@ -68,6 +68,90 @@ defmodule MessageSignatures do
     end
   end
 
+  @doc """
+  Parses the `Signature-Input` / `Signature` headers into labeled entries
+  (in `Signature-Input` order) without verifying anything. Useful for
+  inspecting multi-signature messages before selecting one to verify.
+  """
+  @spec parse_signatures(Message.t()) ::
+          {:ok, [%{label: String.t(), params: SignatureParams.t(), signature: binary()}]}
+          | {:error, Error.t()}
+  def parse_signatures(%Message{} = message) do
+    with {:ok, si_raw} <- fetch_header(message, "signature-input"),
+         {:ok, sig_raw} <- fetch_header(message, "signature"),
+         {:ok, si_members} <- parse_dict(si_raw, :malformed_signature_input),
+         {:ok, sig_members} <- parse_dict(sig_raw, :malformed_signature),
+         :ok <- same_labels(si_members, sig_members) do
+      build_entries(si_members, Map.new(sig_members))
+    end
+  end
+
+  @doc false
+  def select(entries, opts) do
+    cond do
+      label = opts[:label] ->
+        case Enum.find(entries, &(&1.label == label)) do
+          nil -> {:error, %Error{reason: :label_not_found, label: label}}
+          entry -> {:ok, entry}
+        end
+
+      tag = opts[:tag] ->
+        case Enum.filter(entries, &(SignatureParams.tag(&1.params) == tag)) do
+          [entry] -> {:ok, entry}
+          [] -> {:error, %Error{reason: :missing_signature, detail: {:tag, tag}}}
+          _many -> {:error, %Error{reason: :multiple_signatures, detail: {:tag, tag}}}
+        end
+
+      true ->
+        case entries do
+          [entry] -> {:ok, entry}
+          [] -> {:error, %Error{reason: :missing_signature}}
+          _many -> {:error, %Error{reason: :multiple_signatures}}
+        end
+    end
+  end
+
+  defp fetch_header(message, name) do
+    case Message.field_value(message, name) do
+      {:ok, value} -> {:ok, value}
+      :error -> {:error, %Error{reason: :missing_signature, detail: name}}
+    end
+  end
+
+  defp parse_dict(raw, error_reason) do
+    case StructuredField.parse_dictionary(raw) do
+      {:ok, members} -> {:ok, members}
+      {:error, :malformed} -> {:error, %Error{reason: error_reason}}
+    end
+  end
+
+  defp same_labels(si_members, sig_members) do
+    si_labels = Enum.map(si_members, &elem(&1, 0))
+    sig_labels = Enum.map(sig_members, &elem(&1, 0))
+
+    case Enum.sort(si_labels) == Enum.sort(sig_labels) do
+      true -> :ok
+      false -> {:error, %Error{reason: :malformed_signature, label: List.first(si_labels)}}
+    end
+  end
+
+  defp build_entries(si_members, sig_by_label) do
+    si_members
+    |> Enum.reduce_while({:ok, []}, fn {label, member}, {:ok, acc} ->
+      with {:ok, sp} <- SignatureParams.from_member(member),
+           {:item, {:binary, signature}, []} <- Map.fetch!(sig_by_label, label) do
+        {:cont, {:ok, [%{label: label, params: sp, signature: signature} | acc]}}
+      else
+        {:error, %Error{} = e} -> {:halt, {:error, %{e | label: label}}}
+        _bad_sig_member -> {:halt, {:error, %Error{reason: :malformed_signature, label: label}}}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
+  end
+
   defp fetch_key(opts) do
     case opts[:key] do
       {alg, material} ->
