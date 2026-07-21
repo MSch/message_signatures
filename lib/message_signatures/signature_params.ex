@@ -14,10 +14,8 @@ defmodule MessageSignatures.SignatureParams do
 
   defstruct components: [], params: []
 
-  @type t :: %__MODULE__{
-          components: [Component.t()],
-          params: StructuredField.params()
-        }
+  @type member :: Component.item() | {:inner_list, [Component.item()], Component.params()}
+  @type t :: %__MODULE__{components: [Component.t()], params: Component.params()}
 
   @known_params %{
     "created" => :integer,
@@ -78,7 +76,7 @@ defmodule MessageSignatures.SignatureParams do
     end
   end
 
-  @spec from_member(StructuredField.member()) :: {:ok, t()} | {:error, Error.t()}
+  @spec from_member(member()) :: {:ok, t()} | {:error, Error.t()}
   def from_member({:inner_list, items, params}) when is_list(items) and is_list(params) do
     with :ok <- validate_wire_params(params),
          {:ok, components} <- components_from_items(items) do

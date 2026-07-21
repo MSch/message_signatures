@@ -11,7 +11,16 @@ defmodule MessageSignatures.Component do
 
   defstruct name: nil, params: []
 
-  @type t :: %__MODULE__{name: String.t(), params: StructuredField.params()}
+  @type bare_item ::
+          {:integer, integer()}
+          | {:decimal, float()}
+          | {:string, String.t()}
+          | {:token, String.t()}
+          | {:binary, binary()}
+          | {:boolean, boolean()}
+  @type params :: [{String.t(), bare_item()}]
+  @type item :: {:item, bare_item(), params()}
+  @type t :: %__MODULE__{name: String.t(), params: params()}
 
   @derived ~w(@method @target-uri @authority @scheme @request-target @path @query @query-param @status)
   @field_name_punctuation [?!, ?#, ?$, ?%, ?&, ?', ?*, ?+, ?-, ?., ?^, ?_, ?`, ?|, ?~]
@@ -46,7 +55,7 @@ defmodule MessageSignatures.Component do
     end
   end
 
-  @spec from_item(StructuredField.item()) :: {:ok, t()} | {:error, Error.t()}
+  @spec from_item(item()) :: {:ok, t()} | {:error, Error.t()}
   def from_item({:item, {:string, name}, params}) do
     component = %__MODULE__{name: String.downcase(name), params: params}
 
@@ -58,7 +67,7 @@ defmodule MessageSignatures.Component do
 
   def from_item(_other), do: {:error, %Error{reason: :malformed_component}}
 
-  @spec to_item(t()) :: StructuredField.item()
+  @spec to_item(t()) :: item()
   def to_item(%__MODULE__{name: name, params: params}), do: {:item, {:string, name}, params}
 
   @doc "Canonical identifier string as it appears in the signature base."
@@ -69,7 +78,7 @@ defmodule MessageSignatures.Component do
   end
 
   @doc "The bare-item value of a parameter, or nil."
-  @spec param(t(), String.t()) :: StructuredField.bare_item() | nil
+  @spec param(t(), String.t()) :: bare_item() | nil
   def param(%__MODULE__{params: params}, key) do
     case List.keyfind(params, key, 0) do
       {_key, value} -> value

@@ -68,6 +68,26 @@ defmodule MessageSignatures.MixProject do
       main: "MessageSignatures",
       source_ref: "v#{@version}",
       source_url: @source_url,
+      groups_for_modules: [
+        Core: [
+          MessageSignatures,
+          MessageSignatures.Message,
+          MessageSignatures.VerifyResult,
+          MessageSignatures.Key,
+          MessageSignatures.Error,
+          MessageSignatures.SignatureParams,
+          MessageSignatures.Component,
+          MessageSignatures.SignatureBase
+        ],
+        Behaviours: [
+          MessageSignatures.KeyResolver,
+          MessageSignatures.NonceChecker
+        ],
+        Integrations: [
+          MessageSignatures.Plug,
+          MessageSignatures.Req
+        ]
+      ],
       extras: ["README.md", "CHANGELOG.md", "LICENSE"]
     ]
   end
