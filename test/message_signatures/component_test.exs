@@ -127,23 +127,37 @@ defmodule MessageSignatures.ComponentTest do
                value!(~s("@query-param";name="absent"), msg)
     end
 
-    test "repeated query params yield one value per occurrence, in order" do
+    test "repeated query params cannot be covered" do
       msg = req_msg("https://example.com/?tag=a&other=x&tag=b")
-      assert value!(~s("@query-param";name="tag"), msg) == {:ok, ["a", "b"]}
+
+      assert {:error, %Error{reason: :component_not_found}} =
+               value!(~s("@query-param";name="tag"), msg)
     end
 
-    test "@query-param strictly re-encodes reserved bytes and preserves plus" do
-      msg = req_msg("https://example.com/?na%6De=one%2ftwo&name=three+four&name=space%20value")
+    test "@query-param uses form decoding and RFC percent encoding" do
+      msg =
+        req_msg(
+          "https://example.com/?na%6De=one%2ftwo&bar=with+plus+whitespace&fa%C3%A7ade%22%3A%20=something&symbol=~*"
+        )
 
-      assert value!(~s("@query-param";name="name"), msg) ==
-               {:ok, ["one%2Ftwo", "three%2Bfour", "space%20value"]}
+      assert value!(~s("@query-param";name="name"), msg) == {:ok, ["one%2Ftwo"]}
+
+      assert value!(~s("@query-param";name="bar"), msg) ==
+               {:ok, ["with%20plus%20whitespace"]}
+
+      assert value!(~s("@query-param";name="fa%C3%A7ade%22%3A%20"), msg) ==
+               {:ok, ["something"]}
+
+      assert value!(~s("@query-param";name="symbol"), msg) == {:ok, ["%7E*"]}
     end
 
     test "@query-param rejects malformed percent encoding" do
-      msg = req_msg("https://example.com/?name=value%ZZ")
+      for query <- ["name=value%ZZ", "name=%FF"] do
+        msg = req_msg("https://example.com/?#{query}")
 
-      assert {:error, %Error{reason: :component_not_found}} =
-               value!(~s("@query-param";name="name"), msg)
+        assert {:error, %Error{reason: :component_not_found}} =
+                 value!(~s("@query-param";name="name"), msg)
+      end
     end
 
     test "@authority brackets IPv6 hosts and keeps non-default ports outside" do

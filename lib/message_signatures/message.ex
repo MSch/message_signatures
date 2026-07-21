@@ -3,11 +3,15 @@ defmodule MessageSignatures.Message do
   A transport-agnostic HTTP message used for signing and verification.
 
   Header names are stored lowercased with their original order preserved.
+  Binary method values retain their case. Standard method atoms are accepted
+  as shorthand for their conventional uppercase spelling.
   Values remain raw until accessed through `field_value/2` or
   `field_instances/2`, which apply RFC 9421 field canonicalization.
   """
 
   alias MessageSignatures.Error
+
+  @method_shorthands ~w(connect delete get head options patch post put trace)a
 
   @enforce_keys [:kind]
   defstruct kind: nil, method: nil, uri: nil, status: nil, headers: [], trailers: [], request: nil
@@ -73,9 +77,9 @@ defmodule MessageSignatures.Message do
   defp validate_options!(_), do: invalid!("options must be a keyword list")
 
   defp normalize_method!(method) when is_binary(method) and byte_size(method) > 0,
-    do: String.upcase(method)
+    do: method
 
-  defp normalize_method!(method) when is_atom(method) and not is_nil(method),
+  defp normalize_method!(method) when method in @method_shorthands,
     do: method |> Atom.to_string() |> String.upcase()
 
   defp normalize_method!(_), do: invalid!("method is required and must be an atom or string")

@@ -37,6 +37,7 @@ defmodule MessageSignatures.MixProject do
     [
       {:plug, "~> 1.14", optional: true},
       {:req, "~> 0.5", optional: true},
+      {:jason, "~> 1.4", optional: true},
       {:stream_data, "~> 1.1", only: [:dev, :test]},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false}
     ] ++ http_digest_dep()

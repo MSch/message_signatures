@@ -26,8 +26,8 @@ defmodule MessageSignatures.Error do
       in the covered list
     * `:unknown_sf_type` — `sf` parameter on a field whose Structured Fields
       type is not registered and not given via `:sf_types`
-    * `:malformed_field_value` — `sf`/`key` re-serialization failed because
-      the field value does not parse as its declared SF type
+    * `:malformed_field_value` — a component value cannot be represented in an
+      ASCII signature base, or `sf`/`key` re-serialization failed
 
   Selection:
 

@@ -310,6 +310,26 @@ defmodule MessageSignaturesTest do
       assert {:error, %Error{reason: :malformed_signature}} =
                MessageSignatures.parse_signatures(malformed_signature)
     end
+
+    test "rejects duplicate labels in either signature field" do
+      duplicate_input =
+        signed_message([
+          {"signature-input", ~s{sig1=("@method"), sig1=("@path")}},
+          {"signature", "sig1=:aGk=:"}
+        ])
+
+      assert {:error, %Error{reason: :malformed_signature_input}} =
+               MessageSignatures.parse_signatures(duplicate_input)
+
+      duplicate_signature =
+        signed_message([
+          {"signature-input", ~s{sig1=("@method")}},
+          {"signature", "sig1=:aGk=:, sig1=:eW8=:"}
+        ])
+
+      assert {:error, %Error{reason: :malformed_signature}} =
+               MessageSignatures.parse_signatures(duplicate_signature)
+    end
   end
 
   describe "select/2" do
@@ -517,6 +537,19 @@ defmodule MessageSignaturesTest do
       assert {:error, %Error{reason: :signature_mismatch}} = verify(tampered)
     end
 
+    test "treats string method case as signature-significant" do
+      signed = signed_request()
+
+      lowercased =
+        Message.from_request(
+          method: "post",
+          url: URI.to_string(signed.uri),
+          headers: signed.headers
+        )
+
+      assert {:error, %Error{reason: :signature_mismatch}} = verify(lowercased)
+    end
+
     test "maps resolver errors to unknown key context" do
       message = signed_request(key_id: "nobody-home")
 
@@ -624,14 +657,21 @@ defmodule MessageSignaturesTest do
 
     test "returns a labeled error for an authenticated out-of-range expires timestamp" do
       value = 999_999_999_999_999
-      message = signed_request(params: [created: 100, expires: value])
+      message = signed_request(params: [created: 100, expires: value, nonce: "one-use"])
+
+      checker = fn _nonce, _context ->
+        send(self(), :nonce_checked)
+        :ok
+      end
 
       assert {:error,
               %Error{
                 reason: :malformed_signature_input,
                 label: "sig1",
                 detail: {:timestamp_out_of_range, :expires, ^value}
-              }} = verify(message, now: 100)
+              }} = verify(message, now: 100, nonce_checker: checker)
+
+      refute_received :nonce_checked
     end
 
     test "returns labeled errors for authenticated created timestamps at both SF limits" do
@@ -853,10 +893,15 @@ defmodule MessageSignaturesTest do
         | headers: List.keydelete(missing_header.headers, "content-type", 0)
       }
 
-      reject = fn _nonce, _context -> {:error, :replayed} end
+      reject = fn _nonce, _context ->
+        send(test_process, :reject_called)
+        {:error, :replayed}
+      end
 
-      assert {:error, %Error{reason: :nonce_rejected, detail: :replayed}} =
+      assert {:error, %Error{reason: :component_not_found, component: ~s("content-type")}} =
                verify(missing_header, nonce_checker: reject)
+
+      refute_received :reject_called
 
       bad_signature_and_base =
         missing_header
@@ -866,6 +911,30 @@ defmodule MessageSignaturesTest do
 
       assert {:error, %Error{reason: :component_not_found, component: ~s("content-type")}} =
                verify(bad_signature_and_base)
+    end
+
+    test "checks and consumes a nonce only after authenticating the signature" do
+      test_process = self()
+      signed = signed_request(params: [created: @created, nonce: "one-use"])
+
+      checker = fn nonce, _context ->
+        send(test_process, {:nonce_checked, nonce})
+        :ok
+      end
+
+      tampered =
+        Map.update!(signed, :headers, fn headers ->
+          bad_mac = Base.encode64(:binary.copy(<<0>>, 32))
+          List.keyreplace(headers, "signature", 0, {"signature", "sig1=:#{bad_mac}:"})
+        end)
+
+      assert {:error, %Error{reason: :signature_mismatch}} =
+               verify(tampered, nonce_checker: checker)
+
+      refute_received {:nonce_checked, _nonce}
+
+      assert {:ok, _result} = verify(signed, nonce_checker: checker)
+      assert_received {:nonce_checked, "one-use"}
     end
   end
 end

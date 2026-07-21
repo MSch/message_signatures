@@ -174,9 +174,18 @@ defmodule MessageSignatures.StructuredField do
 
   @spec parse_dictionary(binary()) :: {:ok, [{String.t(), member()}]} | {:error, :malformed}
   def parse_dictionary(input) when is_binary(input) do
+    parse_dictionary(input, duplicates: :last_wins)
+  end
+
+  @doc false
+  @spec parse_dictionary(binary(), duplicates: :last_wins | :error) ::
+          {:ok, [{String.t(), member()}]} | {:error, :malformed}
+  def parse_dictionary(input, opts) when is_binary(input) and is_list(opts) do
+    duplicate_policy = Keyword.fetch!(opts, :duplicates)
+
     case trim_sp(input) do
       "" -> {:ok, []}
-      trimmed -> finish(parse_dict_members(trimmed, []))
+      trimmed -> finish(parse_dict_members(trimmed, [], duplicate_policy))
     end
   end
 
@@ -199,10 +208,11 @@ defmodule MessageSignatures.StructuredField do
   defp finish({:ok, members, ""}), do: {:ok, members}
   defp finish(_), do: {:error, :malformed}
 
-  defp parse_dict_members(input, acc) do
+  defp parse_dict_members(input, acc, duplicate_policy) do
     with {:ok, key, rest} <- parse_key(input),
-         {:ok, member, rest} <- parse_dict_value(rest) do
-      continue_members(rest, put_ordered(acc, key, member), &parse_dict_members/2)
+         {:ok, member, rest} <- parse_dict_value(rest),
+         {:ok, acc} <- put_dictionary_member(acc, key, member, duplicate_policy) do
+      continue_members(rest, acc, &parse_dict_members(&1, &2, duplicate_policy))
     end
   end
 
@@ -237,6 +247,13 @@ defmodule MessageSignatures.StructuredField do
 
   # Duplicate keys: last value wins at the first occurrence's position.
   # The accumulator is reversed, but List.keyreplace/4 preserves its position.
+  defp put_dictionary_member(acc, key, member, :last_wins),
+    do: {:ok, put_ordered(acc, key, member)}
+
+  defp put_dictionary_member(acc, key, member, :error) do
+    if List.keymember?(acc, key, 0), do: :error, else: {:ok, [{key, member} | acc]}
+  end
+
   defp put_ordered(acc, key, member) do
     if List.keymember?(acc, key, 0),
       do: List.keyreplace(acc, key, 0, {key, member}),

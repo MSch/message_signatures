@@ -83,10 +83,10 @@ defmodule MessageSignatures do
          :ok <- check_algorithm(algorithm, entry, policy),
          :ok <- check_required_components(entry, policy),
          :ok <- check_freshness(entry, policy, verification_now),
-         :ok <- check_nonce(opts[:nonce_checker], entry, context),
          {:ok, base} <- SignatureBase.build(message, entry.params, sf_types: sf_types),
          :ok <- check_signature(algorithm, material, base, entry),
-         {:ok, result} <- verification_result(entry, algorithm) do
+         {:ok, result} <- verification_result(entry, algorithm),
+         :ok <- check_nonce(opts[:nonce_checker], entry, context) do
       {:ok, result}
     end
   end
@@ -162,7 +162,7 @@ defmodule MessageSignatures do
   end
 
   defp parse_dict(raw, error_reason) do
-    case StructuredField.parse_dictionary(raw) do
+    case StructuredField.parse_dictionary(raw, duplicates: :error) do
       {:ok, members} -> {:ok, members}
       {:error, :malformed} -> {:error, %Error{reason: error_reason}}
     end

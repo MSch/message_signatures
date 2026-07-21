@@ -4,7 +4,7 @@ defmodule MessageSignatures.MessageTest do
   alias MessageSignatures.Message
 
   describe "from_request/1" do
-    test "normalizes method and header names, parses URL" do
+    test "normalizes atom methods and header names, parses URL" do
       msg =
         Message.from_request(
           method: :post,
@@ -16,6 +16,23 @@ defmodule MessageSignatures.MessageTest do
       assert msg.method == "POST"
       assert msg.uri.host == "Example.COM"
       assert [{"content-type", "application/json"}, {"x-ows", "  padded  "}] = msg.headers
+    end
+
+    test "preserves the case of string methods" do
+      msg = Message.from_request(method: "get", url: "https://example.com/")
+
+      assert msg.method == "get"
+
+      custom = Message.from_request(method: "pRoPfInD", url: "https://example.com/")
+      assert custom.method == "pRoPfInD"
+    end
+
+    test "rejects atoms outside the conventional shorthand set" do
+      for method <- [:GET, :GeT, :propfind] do
+        assert_raise MessageSignatures.Error, ~r/invalid_message/, fn ->
+          Message.from_request(method: method, url: "https://example.com/")
+        end
+      end
     end
 
     test "raises on relative URLs and missing method" do

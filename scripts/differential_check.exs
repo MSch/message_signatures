@@ -23,7 +23,7 @@ defmodule DifferentialCheck do
     secret = :crypto.strong_rand_bytes(64)
     created = System.os_time(:second)
     cases = for index <- 1..@runs, do: build_case(index, secret, created)
-    input = Enum.map_join(cases, "\n", &JSON.encode!/1) <> "\n"
+    input = Enum.map_join(cases, "\n", &Jason.encode!/1) <> "\n"
 
     case with_jsonl_file(input, &run_python/1) do
       {:ok, output} -> process_results(cases, output)
@@ -137,7 +137,7 @@ defmodule DifferentialCheck do
     output
     |> output_lines()
     |> Enum.reduce_while({:ok, []}, fn line, {:ok, results} ->
-      case JSON.decode(line) do
+      case Jason.decode(line) do
         {:ok, result} ->
           {:cont, {:ok, [result | results]}}
 
@@ -180,8 +180,8 @@ defmodule DifferentialCheck do
 
   defp print_disagreement({case_, result}) do
     IO.puts("\nDISAGREEMENT - turn this into a fixture:")
-    IO.puts("case: #{JSON.encode!(case_)}")
-    IO.puts("python_result: #{JSON.encode!(result)}")
+    IO.puts("case: #{Jason.encode!(case_)}")
+    IO.puts("python_result: #{Jason.encode!(result)}")
   end
 
   defp fail(reason) do

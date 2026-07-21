@@ -42,7 +42,7 @@ if Code.ensure_loaded?(Req) do
 
       message =
         MessageSignatures.Message.from_request(
-          method: request.method,
+          method: wire_method(request.method),
           url: URI.to_string(request.url),
           headers: flatten_headers(request.headers)
         )
@@ -64,5 +64,10 @@ if Code.ensure_loaded?(Req) do
     defp flatten_headers(headers) do
       for {name, values} <- headers, value <- List.wrap(values), do: {name, value}
     end
+
+    defp wire_method(method) when is_atom(method),
+      do: method |> Atom.to_string() |> String.upcase()
+
+    defp wire_method(method) when is_binary(method), do: method
   end
 end

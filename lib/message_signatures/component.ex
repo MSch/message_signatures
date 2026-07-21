@@ -98,8 +98,7 @@ defmodule MessageSignatures.Component do
   @doc """
   Resolves a component to its base-line values against a message.
 
-  Returns a list: every component yields exactly one value except
-  `@query-param`, where a repeated parameter yields one value per occurrence.
+  Every successfully resolved component yields a one-element list.
   """
   @spec value(t(), Message.t(), keyword()) :: {:ok, [String.t()]} | {:error, Error.t()}
   def value(%__MODULE__{} = component, %Message{} = message, opts) do
@@ -259,8 +258,8 @@ defmodule MessageSignatures.Component do
     with {:ok, wanted} <- pct_recode(raw_name),
          {:ok, pairs} <- query_pairs(uri.query || "") do
       case for {name, value} <- pairs, name == wanted, do: value do
-        [] -> not_found(component)
-        values -> {:ok, values}
+        [value] -> {:ok, [value]}
+        _missing_or_repeated -> not_found(component)
       end
     else
       _ -> not_found(component)
@@ -293,7 +292,9 @@ defmodule MessageSignatures.Component do
 
   defp pct_recode(string) do
     if valid_percent_encoding?(string) do
-      {:ok, string |> URI.decode() |> URI.encode(&unreserved?/1)}
+      decoded = string |> String.replace("+", " ") |> URI.decode()
+
+      if String.valid?(decoded), do: {:ok, URI.encode(decoded, &form_safe?/1)}, else: :error
     else
       :error
     end
@@ -310,8 +311,8 @@ defmodule MessageSignatures.Component do
 
   defp hex_digit?(byte), do: byte in ?0..?9 or byte in ?A..?F or byte in ?a..?f
 
-  defp unreserved?(byte),
-    do: byte in ?A..?Z or byte in ?a..?z or byte in ?0..?9 or byte in [?-, ?., ?_, ?~]
+  defp form_safe?(byte),
+    do: byte in ?A..?Z or byte in ?a..?z or byte in ?0..?9 or byte in [?*, ?-, ?., ?_]
 
   defp not_found(component),
     do: {:error, %Error{reason: :component_not_found, component: serialize(component)}}

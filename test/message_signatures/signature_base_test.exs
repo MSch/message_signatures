@@ -38,23 +38,13 @@ defmodule MessageSignatures.SignatureBaseTest do
     assert SignatureBase.build(message(), sp, []) == {:ok, expected}
   end
 
-  test "repeated @query-param values become repeated lines under one identifier" do
+  test "repeated @query-param values fail base construction" do
     msg =
       Message.from_request(method: :get, url: "https://example.com/?tag=a&tag=b", headers: [])
 
     {:ok, sp} = SignatureParams.new([~s("@query-param";name="tag")], created: 1)
 
-    assert {:ok, base} = SignatureBase.build(msg, sp, [])
-
-    assert base ==
-             Enum.join(
-               [
-                 ~s("@query-param";name="tag": a),
-                 ~s("@query-param";name="tag": b),
-                 ~s|"@signature-params": ("@query-param";name="tag");created=1|
-               ],
-               "\n"
-             )
+    assert {:error, %Error{reason: :component_not_found}} = SignatureBase.build(msg, sp, [])
   end
 
   test "duplicate identifiers fail" do
@@ -62,6 +52,33 @@ defmodule MessageSignatures.SignatureBaseTest do
 
     assert {:error, %Error{reason: :duplicate_component, component: ~s("@method")}} =
              SignatureBase.build(message(), sp, [])
+  end
+
+  test "parameter order is insignificant when detecting duplicate identifiers" do
+    {:ok, sp} =
+      SignatureParams.new(
+        [~s("content-type";sf;req), ~s("content-type";req;sf)],
+        created: 1
+      )
+
+    assert {:error, %Error{reason: :duplicate_component, component: ~s("content-type";req;sf)}} =
+             SignatureBase.build(message(), sp, [])
+  end
+
+  test "rejects component values outside the signature-base character set" do
+    for value <- ["caf\u00E9", "first\rsecond", "first\nsecond"] do
+      msg =
+        Message.from_request(
+          method: :get,
+          url: "https://example.com/",
+          headers: [{"x-test", value}]
+        )
+
+      {:ok, sp} = SignatureParams.new(["x-test"], created: 1)
+
+      assert {:error, %Error{reason: :malformed_field_value, component: ~s("x-test")}} =
+               SignatureBase.build(msg, sp, [])
+    end
   end
 
   test "unresolvable components propagate" do
