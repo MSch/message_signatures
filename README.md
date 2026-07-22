@@ -1,4 +1,4 @@
-# message_signatures
+# MessageSignatures
 
 [![CI](https://github.com/ivan-podgurskiy/message_signatures/actions/workflows/ci.yml/badge.svg)](https://github.com/ivan-podgurskiy/message_signatures/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -18,13 +18,6 @@ Deployment profiles are emerging around the standard. Mastodon documents its
 from the older Cavage draft, while Xsolla's
 [payment-provider implementation guide](https://developers.xsolla.com/payment-providers/implementation/)
 uses RFC 9421 together with `Content-Digest`.
-
-Related Hex packages include
-[`http_signatures`](https://hex.pm/packages/http_signatures), which is owned
-on Hex by Pleroma, and
-[`http_message_signatures`](https://hex.pm/packages/http_message_signatures),
-currently published as version `1.0.0-alpha.1`. This package targets the final
-RFC 9421 wire format and its canonicalization rules.
 
 ## Installation
 
