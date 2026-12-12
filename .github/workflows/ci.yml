@@ -8,7 +8,7 @@ on:
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     name: Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }}
     strategy:
       fail-fast: false
@@ -16,9 +16,17 @@ jobs:
         include:
           - elixir: "1.15"
             otp: "25"
+            os: ubuntu-24.04
           - elixir: "1.18"
             otp: "27"
+            os: ubuntu-24.04
             lint: true
+          - elixir: "1.19"
+            otp: "28"
+            os: ubuntu-26.04
+          - elixir: "1.20"
+            otp: "29"
+            os: ubuntu-26.04
     env:
       MIX_ENV: test
     steps:
